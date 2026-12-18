@@ -150,6 +150,9 @@ class MarketplaceBot:
         self._menu_rows_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._settings_cache: tuple[float, dict[str, Any]] | None = None
         self._bot_username: str | None = None
+        self._member_ok: dict[int, float] = {}
+        self._categories_cache: tuple[float, list[str]] = (0.0, [])
+        self._seen_users: dict[str, str | None] = {}
 
     async def get_bot_settings(self) -> dict[str, Any]:
         if self._settings_cache and monotonic() - self._settings_cache[0] < 2:
@@ -180,12 +183,18 @@ class MarketplaceBot:
         channel_id = (settings.get("force_join_channel_id") or "").strip()
         if not channel_id:
             return True, settings
+        if self._member_ok.get(user_id, 0.0) > monotonic():
+            return True, settings
         try:
             member = await self.bot.get_chat_member(channel_id, user_id)
             allowed = is_channel_member_status(
                 str(getattr(member, "status", "")),
                 getattr(member, "is_member", None),
             )
+            if allowed:
+                if len(self._member_ok) > 50000:
+                    self._member_ok.clear()
+                self._member_ok[user_id] = monotonic() + 300
             return allowed, settings
         except Exception as exc:
             LOGGER.warning(
@@ -1382,6 +1391,9 @@ class MarketplaceBot:
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def get_categories(self) -> list[str]:
+        cached_at, cached = self._categories_cache
+        if cached_at and monotonic() - cached_at < 30:
+            return cached
         async with self.sessions() as session:
             result = await session.execute(
                 text(
@@ -1391,7 +1403,9 @@ class MarketplaceBot:
                     """
                 )
             )
-            return [str(row[0]) for row in result.all()]
+            categories = [str(row[0]) for row in result.all()]
+        self._categories_cache = (monotonic(), categories)
+        return categories
 
     async def product_detail_view(
         self, product_id: int, quantity: int
@@ -2761,6 +2775,99 @@ class MarketplaceBot:
                     )
         return None
 
+    async def ensure_sales_feed_column(self) -> None:
+        """Add the sales-feed marker column once; mark existing paid orders as posted."""
+        async with self.sessions() as session:
+            async with session.begin():
+                exists = await session.scalar(
+                    text(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name = 'marketplace_orders' "
+                        "AND column_name = 'sales_feed_posted_at'"
+                    )
+                )
+                if not exists:
+                    await session.execute(
+                        text(
+                            "ALTER TABLE marketplace_orders "
+                            "ADD COLUMN sales_feed_posted_at TIMESTAMPTZ"
+                        )
+                    )
+                    await session.execute(
+                        text(
+                            "UPDATE marketplace_orders SET sales_feed_posted_at = NOW() "
+                            "WHERE payment_status = 'paid'"
+                        )
+                    )
+
+    async def ensure_performance_indexes(self) -> None:
+        statements = [
+            "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+            "CREATE INDEX IF NOT EXISTS idx_products_active_updated "
+            "ON marketplace_products (active, updated_at DESC, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_products_name_trgm "
+            "ON marketplace_products USING gin (name gin_trgm_ops)",
+            "CREATE INDEX IF NOT EXISTS idx_orders_user_created "
+            "ON marketplace_orders (telegram_user_id, created_at DESC, id DESC)",
+        ]
+        for statement in statements:
+            try:
+                async with self.sessions() as session:
+                    async with session.begin():
+                        await session.execute(text(statement))
+            except Exception as exc:
+                LOGGER.warning("Index setup skipped (%s): %s", statement[:60], exc)
+
+    async def post_sales_feed(self) -> None:
+        settings = await self.get_bot_settings()
+        channel = (
+            os.environ.get("SALES_FEED_CHANNEL_ID", "").strip()
+            or str(settings.get("force_join_channel_id") or "").strip()
+        )
+        if not channel:
+            return
+        async with self.sessions() as session:
+            async with session.begin():
+                rows = (
+                    await session.execute(
+                        text(
+                            """
+                            UPDATE marketplace_orders
+                            SET sales_feed_posted_at = NOW()
+                            WHERE id IN (
+                              SELECT id FROM marketplace_orders
+                              WHERE payment_status = 'paid'
+                                AND sales_feed_posted_at IS NULL
+                              ORDER BY id
+                              LIMIT 10
+                              FOR UPDATE SKIP LOCKED
+                            )
+                            RETURNING id, product_name_snapshot, quantity,
+                                      telegram_user_id
+                            """
+                        )
+                    )
+                ).mappings().all()
+        for row in rows:
+            try:
+                await self.bot.send_message(
+                    channel,
+                    "🛒 <b>New sale</b>\n"
+                    f"{escape(row['product_name_snapshot'])} × {row['quantity']}\n"
+                    f"Buyer: user ***{escape(str(row['telegram_user_id'])[-4:])}",
+                )
+            except Exception as exc:
+                LOGGER.warning("Sales feed post failed for order #%s: %s", row["id"], exc)
+                async with self.sessions() as session:
+                    async with session.begin():
+                        await session.execute(
+                            text(
+                                "UPDATE marketplace_orders "
+                                "SET sales_feed_posted_at = NULL WHERE id = :id"
+                            ),
+                            {"id": row["id"]},
+                        )
+
     async def monitor_pending_crypto_payments(self) -> None:
         async with self.sessions() as session:
             async with session.begin():
@@ -3024,7 +3131,7 @@ class MarketplaceBot:
             refs = result.mappings().all()
         rewarded = sum(1 for row in refs if row["status"] == "rewarded")
         pending = sum(1 for row in refs if row["status"] == "pending")
-        bot_user = (await self.bot.get_me()).username
+        bot_user = await self.get_bot_username()
         ref_link = (
             f"https://t.me/{bot_user}?start=ref_{user_id}"
             if bot_user
@@ -3071,6 +3178,12 @@ class MarketplaceBot:
     async def ensure_message_account(self, message: Message) -> None:
         if not message.from_user:
             return
+        seen_key = str(message.from_user.id)
+        if self._seen_users.get(seen_key, "") == message.from_user.username:
+            return
+        if len(self._seen_users) > 50000:
+            self._seen_users.clear()
+        self._seen_users[seen_key] = message.from_user.username
         async with self.sessions() as session:
             async with session.begin():
                 await self.ensure_account(
