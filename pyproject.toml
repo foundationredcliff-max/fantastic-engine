@@ -1,0 +1,19 @@
+[project]
+name = "vouchers-x-aiogram-worker"
+version = "0.1.0"
+description = "Aiogram Telegram selling bot for Vouchers X Marketplace"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.34.0",
+    "asyncpg>=0.32.0",
+    "fastapi>=0.168.3",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "uvicorn>=0.58.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+package = false

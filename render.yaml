@@ -1,0 +1,18 @@
+services:
+  - type: worker
+    name: vouchers-x-aiogram-bot
+    runtime: python
+    rootDir: services/telegram-bot
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: DATABASE_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: PAYMENT_INSTRUCTIONS
+        sync: false
+      - key: SUPPORT_CONTACT
+        sync: false
